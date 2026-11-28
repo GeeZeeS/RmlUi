@@ -105,6 +105,21 @@ private:
 
 	bool font_effects_dirty;
 	FontEffectsHandle font_effects_handle;
+
+	// Text under an enlarging transform (an ancestor's transform: scale) is rasterised at the scale it is drawn at:
+	// with a font face that many times the size, its glyph quads scaled back down, so the layout is unchanged and the
+	// glyphs are not small bitmaps stretched up. 1 without a transform, or one that does not enlarge.
+	float RasterScale() const;
+	// Keeps the raster face and its effects in step with raster_scale and the element's own face.
+	void UpdateRasterFace(FontFaceHandle font_face_handle);
+
+	float raster_scale = 1.f;
+	bool raster_pixel_aligned = true;
+	FontFaceHandle raster_face_handle = 0;
+	FontFaceHandle raster_base_face_handle = 0;
+	FontEffectsHandle raster_effects_handle = 0;
+	FontEffectsHandle raster_base_effects_handle = 0;
+	int raster_handle_version = 0;
 };
 
 } // namespace Rml

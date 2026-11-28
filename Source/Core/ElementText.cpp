@@ -123,6 +123,11 @@ const String& ElementText::GetText() const
 	return text;
 }
 
+namespace {
+	float PixelAlignedScale(const TransformState* state);
+	Vector2f PixelAlignedTranslation(const TransformState* state, Vector2f translation);
+} // namespace
+
 void ElementText::OnRender()
 {
 	RMLUI_ZoneScoped;
@@ -144,6 +149,17 @@ void ElementText::OnRender()
 		font_handle_version = new_version;
 		geometry_dirty = true;
 	}
+
+	// Rasterise at the scale the text is drawn at.
+	const float new_raster_scale = RasterScale();
+	const bool new_pixel_aligned = PixelAlignedScale(GetTransformState()) > 0.f;
+	if (new_raster_scale != raster_scale || new_pixel_aligned != raster_pixel_aligned)
+	{
+		raster_scale = new_raster_scale;
+		raster_pixel_aligned = new_pixel_aligned;
+		geometry_dirty = true;
+	}
+	UpdateRasterFace(font_face_handle);
 
 	// Regenerate the geometry if the colour or font configuration has altered.
 	if (geometry_dirty)
@@ -171,7 +187,7 @@ void ElementText::OnRender()
 		generated_decoration = decoration_property;
 	}
 
-	const Vector2f translation = GetAbsoluteOffset();
+	const Vector2f translation = PixelAlignedTranslation(GetTransformState(), GetAbsoluteOffset());
 
 	bool render = true;
 
@@ -479,6 +495,137 @@ bool ElementText::UpdateFontEffects()
 	return false;
 }
 
+namespace {
+	// A uniform, axis-aligned transform can draw each font-atlas texel on one screen pixel.
+	// Leave rotated, skewed and perspective text on the general transform path.
+	float PixelAlignedScale(const TransformState* state)
+	{
+		const Matrix4f* transform = state ? state->GetTransform() : nullptr;
+		if (!transform)
+			return 1.f;
+		const Vector4f origin = *transform * Vector4f(0, 0, 0, 1);
+		const Vector4f step_x = *transform * Vector4f(1, 0, 0, 0);
+		const Vector4f step_y = *transform * Vector4f(0, 1, 0, 0);
+		constexpr float tolerance = 0.0001f;
+		if (origin.w <= 0.f || Math::Absolute(step_x.w) > tolerance || Math::Absolute(step_y.w) > tolerance)
+			return 0.f;
+		const Vector2f x(step_x.x / origin.w, step_x.y / origin.w);
+		const Vector2f y(step_y.x / origin.w, step_y.y / origin.w);
+		if (x.x <= 0.f || Math::Absolute(x.y) > tolerance || Math::Absolute(y.x) > tolerance || Math::Absolute(x.x - y.y) > tolerance)
+			return 0.f;
+		constexpr float min_pixel_scale = 0.25f;
+		constexpr float max_pixel_scale = 8.f;
+		return x.x >= min_pixel_scale && x.x <= max_pixel_scale ? x.x : 0.f;
+	}
+
+	Vector2f PixelAlignedTranslation(const TransformState* state, Vector2f translation)
+	{
+		const float scale = PixelAlignedScale(state);
+		if (scale <= 0.f)
+			return translation;
+		Vector4f screen(translation.x, translation.y, 0, 1);
+		if (const Matrix4f* transform = state ? state->GetTransform() : nullptr)
+			screen = *transform * screen;
+		const Vector2f position(screen.x / screen.w, screen.y / screen.w);
+		return translation + (Vector2f(Math::Round(position.x), Math::Round(position.y)) - position) / scale;
+	}
+
+	void FitRasterGlyphs(Vector<Vertex>& vertices, size_t begin, Vector2f position, float fit, bool pixel_aligned)
+	{
+		constexpr size_t vertices_per_glyph = 4; // FontFaceLayer emits one quad per glyph, including effects.
+		if (!pixel_aligned || (vertices.size() - begin) % vertices_per_glyph != 0)
+		{
+			for (size_t v = begin; v < vertices.size(); ++v)
+				vertices[v].position.x = position.x + (vertices[v].position.x - position.x) * fit;
+			return;
+		}
+		for (size_t v = begin; v < vertices.size(); v += vertices_per_glyph)
+		{
+			const Vector2f origin = vertices[v].position;
+			const Vector2f aligned(Math::Round(position.x + (origin.x - position.x) * fit), Math::Round(origin.y));
+			// Fit the advances to the layout, preserving the rasterized shape of each letter.
+			for (size_t corner = 0; corner < vertices_per_glyph; ++corner)
+				vertices[v + corner].position += aligned - origin;
+		}
+	}
+} // namespace
+
+float ElementText::RasterScale() const
+{
+	const float pixel_scale = PixelAlignedScale(GetTransformState());
+	if (pixel_scale > 0.f)
+		return pixel_scale;
+	const TransformState* state = GetTransformState();
+	const Matrix4f* transform = state ? state->GetTransform() : nullptr;
+	if (!transform)
+		return 1.f;
+
+	// How far a unit step along each axis lands on screen: the transform's scale at this element, whatever else
+	// (translation, perspective) it carries.
+	const Vector4f origin = *transform * Vector4f(0, 0, 0, 1);
+	const Vector4f step_x = *transform * Vector4f(1, 0, 0, 1);
+	const Vector4f step_y = *transform * Vector4f(0, 1, 0, 1);
+	if (origin.w <= 0.f || step_x.w <= 0.f || step_y.w <= 0.f)
+		return 1.f;
+
+	const Vector2f o(origin.x / origin.w, origin.y / origin.w);
+	const Vector2f x(step_x.x / step_x.w, step_x.y / step_x.w);
+	const Vector2f y(step_y.x / step_y.w, step_y.y / step_y.w);
+	const float scale = Math::Max((x - o).Magnitude(), (y - o).Magnitude());
+
+	// Quarter steps, so an animated scale regenerates the text a few times rather than every frame. Only enlarging
+	// transforms need it, and a few times the size is as sharp as it gets.
+	return Math::Clamp(Math::Round(scale * 4.f) / 4.f, 1.f, 4.f);
+}
+
+void ElementText::UpdateRasterFace(const FontFaceHandle font_face_handle)
+{
+	if (raster_scale == 1.f)
+	{
+		raster_face_handle = 0;
+		raster_base_face_handle = 0;
+		return;
+	}
+
+	FontEngineInterface* font_engine = GetFontEngineInterface();
+	if (raster_face_handle == 0 || raster_base_face_handle != font_face_handle ||
+		font_engine->GetFontMetrics(raster_face_handle).size != Math::RoundToInteger(GetComputedValues().font_size() * raster_scale))
+	{
+		const auto& computed = GetComputedValues();
+		raster_face_handle = font_engine->GetFontFaceHandle(computed.font_family(), computed.font_style(), computed.font_weight(),
+			Math::RoundToInteger(computed.font_size() * raster_scale));
+		raster_base_face_handle = font_face_handle;
+		raster_base_effects_handle = 0;
+		raster_handle_version = 0;
+		geometry_dirty = true;
+	}
+	if (raster_face_handle == 0)
+		return;
+
+	// The same effects (outline, shadow, ...) at the raster size, prepared again whenever the element's own change.
+	if (raster_base_effects_handle != font_effects_handle)
+	{
+		static const FontEffectList empty_font_effects;
+		const FontEffectList* font_effects = &empty_font_effects;
+		if (GetComputedValues().has_font_effect())
+		{
+			if (const Property* p = GetProperty(PropertyId::FontEffect))
+				if (FontEffectsPtr effects = p->Get<FontEffectsPtr>())
+					font_effects = &effects->list;
+		}
+		raster_effects_handle = font_engine->PrepareFontEffects(raster_face_handle, *font_effects);
+		raster_base_effects_handle = font_effects_handle;
+		geometry_dirty = true;
+	}
+
+	const int version = font_engine->GetVersion(raster_face_handle);
+	if (version != raster_handle_version)
+	{
+		raster_handle_version = version;
+		geometry_dirty = true;
+	}
+}
+
 void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFaceHandle font_face_handle)
 {
 	RMLUI_ZoneScopedC(0xD2691E);
@@ -488,14 +635,45 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
 	const auto& computed = GetComputedValues();
 	const TextShapingContext text_shaping_context{computed.language(), computed.direction(), computed.font_kerning(), computed.letter_spacing()};
 
+	// Under an enlarging transform, generate the glyphs with the raster face at that scale and shrink the quads back
+	// afterwards (RasterScale()); widths come back in layout units either way.
+	const bool rasterise_scaled = (raster_scale != 1.f && raster_face_handle != 0);
+	const TextShapingContext raster_shaping_context{computed.language(), computed.direction(), computed.font_kerning(),
+		computed.letter_spacing() * raster_scale};
+
 	TexturedMeshList mesh_list;
 	mesh_list.reserve(geometry.size());
 
+	const auto generate_string = [&](StringView string, Vector2f position) -> int {
+		if (!rasterise_scaled)
+			return GetFontEngineInterface()->GenerateString(render_manager, font_face_handle, font_effects_handle, string, position, colour, opacity,
+				text_shaping_context, mesh_list);
+		// Where each mesh's vertices for this string start (a mesh the string adds starts at 0).
+		Vector<size_t> first_vertex(mesh_list.size());
+		for (size_t i = 0; i < mesh_list.size(); i++)
+			first_vertex[i] = mesh_list[i].mesh.vertices.size();
+
+		const Vector2f raster_position = position * raster_scale;
+		const int raster_width = GetFontEngineInterface()->GenerateString(render_manager, raster_face_handle, raster_effects_handle, string,
+			raster_position, colour, opacity, raster_shaping_context, mesh_list);
+		const int layout_width = GetFontEngineInterface()->GetStringWidth(font_face_handle, string, text_shaping_context);
+
+		// The larger face's advances do not shrink back to the layout face's exactly: fit the string's glyphs to the width
+		// the layout gave it, so the text never runs past its box (a few percent at most).
+		if (raster_width > 0 && layout_width > 0)
+		{
+			const float fit = float(layout_width) * raster_scale / float(raster_width);
+			for (size_t i = 0; i < mesh_list.size(); i++)
+			{
+				Vector<Vertex>& vertices = mesh_list[i].mesh.vertices;
+				FitRasterGlyphs(vertices, i < first_vertex.size() ? first_vertex[i] : 0, raster_position, fit, raster_pixel_aligned);
+			}
+		}
+		return layout_width;
+	};
+
 	for (Line& line : lines)
-	{
-		line.width = GetFontEngineInterface()->GenerateString(render_manager, font_face_handle, font_effects_handle, line.text, line.position, colour,
-			opacity, text_shaping_context, mesh_list);
-	}
+		line.width = generate_string(line.text, line.position);
 
 	const auto text_overflows_on_line = [&](const Line& line) { return line.position.x + line.width > text_overflow.overflow_width; };
 	if (text_overflow.enabled && std::any_of(lines.begin(), lines.end(), text_overflows_on_line))
@@ -524,9 +702,16 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
 				text_submit_view = abbreviated_text;
 			}
 
-			line.width = GetFontEngineInterface()->GenerateString(render_manager, font_face_handle, font_effects_handle, text_submit_view,
-				line.position, colour, opacity, text_shaping_context, mesh_list);
+			line.width = generate_string(text_submit_view, line.position);
 		}
+	}
+
+	if (rasterise_scaled)
+	{
+		const float shrink = 1.f / raster_scale;
+		for (TexturedMesh& textured_mesh : mesh_list)
+			for (Vertex& vertex : textured_mesh.mesh.vertices)
+				vertex.position *= shrink;
 	}
 
 	// Apply the new geometry and textures. Reuse the old geometry if the mesh matches, which can be relatively common
